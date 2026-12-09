@@ -1,0 +1,17 @@
+# Run on the NAS with:  docker compose up -d --build
+# (Synology: Container Manager > Project > Create, and point it at this folder.)
+services:
+  pms:
+    build: .
+    image: shangrila-pms:latest
+    container_name: shangrila-pms
+    restart: unless-stopped
+    ports:
+      - "3000:3000"            # open http://<NAS-IP>:3000 in a browser
+    environment:
+      TZ: Asia/Kolkata         # set to your office time zone - it decides what "today" is for day-end notes
+      ADMIN_EMAIL: admin@shangrila.local
+      ADMIN_PASSWORD: change-me-now   # only used the very first time, when the database is empty
+      BACKUP_KEEP: "30"        # daily backups to keep (0 = turn off)
+    volumes:
+      - ./data:/app/data       # database + backups stay on the NAS, outside the container
