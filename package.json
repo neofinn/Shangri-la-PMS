@@ -5,9 +5,12 @@
   "main": "server.js",
   "scripts": {
     "start": "node --no-warnings server.js",
-    "seed": "node --no-warnings seed.js"
+    "seed": "node --no-warnings seed.js",
+    "build:demo": "node demo/build.js"
   },
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "dependencies": {
     "express": "^4.21.2"
   }

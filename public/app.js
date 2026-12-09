@@ -110,6 +110,23 @@
     return close;
   }
 
+  // In-page confirmation dialog (window.confirm is blocked in some embedded viewers).
+  function confirmBox(message, okLabel = 'OK') {
+    return new Promise((resolve) => {
+      let answered = false;
+      const done = (v) => { if (!answered) { answered = true; resolve(v); } };
+      modal(`<h2>Please confirm</h2><p>${esc(message)}</p>
+        <div class="actions"><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary danger-fill" id="cb-ok">${esc(okLabel)}</button></div>`,
+      (el, closeFn) => {
+        $('#cb-ok', el).addEventListener('click', () => { done(true); closeFn(); });
+        $('#cb-ok', el).focus();
+      });
+      // Any other way of closing (Cancel, Esc, clicking outside) means no.
+      const obs = new MutationObserver(() => { if (!$('#modal-root').children.length) { obs.disconnect(); done(false); } });
+      obs.observe($('#modal-root'), { childList: true });
+    });
+  }
+
   function formModal({ title, body, submit = 'Save', onSubmit, onMount }) {
     modal(`<h2>${esc(title)}</h2><form>${body}<div class="err"></div>
       <div class="actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${esc(submit)}</button></div></form>`,
@@ -335,7 +352,7 @@
   function bindDeleteNotes(root) {
     $$('[data-del-note]', root).forEach((a) => a.addEventListener('click', async (e) => {
       e.preventDefault();
-      if (!confirm('Delete this day-end note?')) return;
+      if (!(await confirmBox('Delete this day-end note?', 'Delete'))) return;
       try { await api(`/notes/${a.dataset.delNote}`, { method: 'DELETE' }); toast('Note deleted'); route(); } catch (err) { toast(err.message, true); }
     }));
   }
@@ -601,12 +618,12 @@
     $$('[data-editw]', m).forEach((b) => b.addEventListener('click', () => packageModal(p, d.packages.find((w) => String(w.id) === b.dataset.editw))));
     $$('[data-delw]', m).forEach((b) => b.addEventListener('click', async () => {
       const w = d.packages.find((x) => String(x.id) === b.dataset.delw);
-      if (!confirm(`Remove added work "${w.name}"?`)) return;
+      if (!(await confirmBox(`Remove added work "${w.name}"?`, 'Remove'))) return;
       try { await api(`/packages/${w.id}`, { method: 'DELETE' }); toast('Removed'); route(); } catch (err) { toast(err.message, true); }
     }));
     $('#nt', m)?.addEventListener('click', () => newTaskModal({ projectId: p.id }));
     $('#dp', m)?.addEventListener('click', async () => {
-      if (!confirm(`Delete project ${p.code} and ALL its tickets and notes? This cannot be undone.`)) return;
+      if (!(await confirmBox(`Delete project ${p.code} and ALL its tickets and notes? This cannot be undone.`, 'Delete project'))) return;
       try { await api(`/projects/${p.id}`, { method: 'DELETE' }); toast('Project deleted'); location.hash = '#/projects'; } catch (e) { toast(e.message, true); }
     });
 
@@ -694,7 +711,7 @@
     $('#dn', m)?.addEventListener('click', () => dayEndModal(t, myToday));
     $('#et', m)?.addEventListener('click', () => editTaskModal(t));
     $('#dt', m)?.addEventListener('click', async () => {
-      if (!confirm(`Delete ${t.key}? Its notes and comments will be deleted too.`)) return;
+      if (!(await confirmBox(`Delete ${t.key}? Its notes and comments will be deleted too.`, 'Delete ticket'))) return;
       try { await api(`/tasks/${t.id}`, { method: 'DELETE' }); toast('Ticket deleted'); location.hash = `#/projects/${t.project_id}`; } catch (e) { toast(e.message, true); }
     });
     $('#st', m)?.addEventListener('change', async (e) => {
@@ -826,5 +843,11 @@
   }
 
   window.addEventListener('hashchange', () => { $('#modal-root').innerHTML = ''; route(); });
+  // Sign-out-and-restart hook, used by the online demo to switch people without reloading.
+  window.pmsRestart = () => {
+    S.user = null;
+    $('#modal-root').innerHTML = '';
+    if (location.hash === '#/') route(); else location.hash = '#/';
+  };
   route();
 })();
