@@ -1,0 +1,14 @@
+{
+  "name": "shangri-la-pms",
+  "version": "1.0.0",
+  "description": "Project management system for Shangri-la Engineering - structural detailing & drafting",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "seed": "node --no-warnings seed.js"
+  },
+  "engines": { "node": ">=22.13" },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
