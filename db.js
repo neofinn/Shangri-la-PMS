@@ -104,6 +104,68 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE INDEX IF NOT EXISTS idx_activity_task ON activity(task_id);
 `);
 
+// ---- additions in v1.1 ----
+// Work packages: new work added to an existing project (extra scope, change orders,
+// revisions). Tickets with no package belong to the project's original scope.
+db.exec(`
+CREATE TABLE IF NOT EXISTS work_packages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  reference TEXT,
+  description TEXT,
+  received_date TEXT,
+  due_date TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_packages_project ON work_packages(project_id);
+`);
+
+// Upgrade databases created by earlier versions.
+const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+if (!columns('tasks').includes('package_id')) {
+  db.exec('ALTER TABLE tasks ADD COLUMN package_id INTEGER REFERENCES work_packages(id) ON DELETE SET NULL');
+}
+if (!columns('projects').includes('nas_path')) {
+  db.exec('ALTER TABLE projects ADD COLUMN nas_path TEXT');
+}
+
+// Local calendar date (honours the TZ environment variable).
+function localDate(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+// ---- automatic backups ----
+// A consistent copy of the database is written once a day to BACKUP_DIR
+// (default: data/backups) and the newest BACKUP_KEEP copies are kept.
+const BACKUP_DIR = process.env.BACKUP_DIR || path.join(path.dirname(DB_PATH), 'backups');
+const BACKUP_KEEP = Number(process.env.BACKUP_KEEP ?? 30);
+
+function listBackups() {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+  return fs.readdirSync(BACKUP_DIR).filter((f) => /^pms-[\d-_]+\.db$/.test(f)).sort().reverse()
+    .map((f) => { const s = fs.statSync(path.join(BACKUP_DIR, f)); return { name: f, size: s.size, created: s.mtime.toISOString() }; });
+}
+
+function backup({ force = false } = {}) {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const stamp = force ? `${localDate()}_${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}` : localDate();
+  const file = path.join(BACKUP_DIR, `pms-${stamp}.db`);
+  if (fs.existsSync(file)) return null;
+  db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+  for (const old of listBackups().slice(BACKUP_KEEP)) fs.rmSync(path.join(BACKUP_DIR, old.name), { force: true });
+  return path.basename(file);
+}
+
+function startBackups() {
+  if (!BACKUP_KEEP) return console.log('Automatic backups are off (BACKUP_KEEP=0)');
+  const run = () => { try { const f = backup(); if (f) console.log(`Backup written: ${path.join(BACKUP_DIR, f)}`); } catch (e) { console.error('Backup failed:', e.message); } };
+  run();
+  setInterval(run, 60 * 60 * 1000).unref();
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -140,4 +202,4 @@ function tx(fn) {
   }
 }
 
-module.exports = { db, hashPassword, verifyPassword, tx };
+module.exports = { db, hashPassword, verifyPassword, tx, localDate, backup, listBackups, startBackups, BACKUP_DIR, DB_PATH };

@@ -162,3 +162,7 @@ label { display: block; font-size: 12px; font-weight: 600; color: #3b4654; margi
   .main { padding: 16px; }
   .g2, .g3, .side-col { grid-template-columns: 1fr; }
 }
+.addwork { background: #fdf2f8; color: #9d174d; border: 1px solid #fbcfe8; }
+.spacer { flex: 1; }
+.shell { background: linear-gradient(to right, var(--side) 220px, transparent 220px); }
+@media (max-width: 900px) { .shell { background: none; } .side { background: var(--side); } }

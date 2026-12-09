@@ -38,6 +38,23 @@
   const statusBadge = (s) => `<span class="badge s-${cls(s)}">${esc(s)}</span>`;
   const prioBadge = (p) => `<span class="badge p-${cls(p)}">${esc(p)}</span>`;
   const scopeBadge = (s) => (s === 'Full' ? '<span class="badge full" title="Whole project assigned">FULL PROJECT</span>' : '');
+  const pkgBadge = (t) => (t.package_name ? `<span class="badge addwork" title="Added work: ${esc(t.package_name)}">+ ${esc(t.package_name)}</span>` : '');
+  const pkgOptions = (packages, sel) => `<option value="">Original scope</option>` + packages
+    .map((w) => `<option value="${w.id}" ${String(w.id) === String(sel ?? '') ? 'selected' : ''}>+ ${esc(w.name)}${w.reference ? ` (${esc(w.reference)})` : ''}</option>`).join('');
+  // Clipboard API needs HTTPS; on a NAS over plain http fall back to execCommand.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(() => toast('Copied'), () => copyFallback(text));
+    }
+    copyFallback(text);
+  }
+  function copyFallback(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('Copied'); } catch { toast('Copy failed - select the text manually', true); }
+    ta.remove();
+  }
   const bar = (p) => `<div class="progress" title="${Number(p) || 0}%"><i style="width:${Math.min(100, Number(p) || 0)}%"></i></div>`;
   const hrs = (h) => `${Math.round((Number(h) || 0) * 10) / 10}h`;
 
@@ -93,7 +110,7 @@
     return close;
   }
 
-  function formModal({ title, body, submit = 'Save', onSubmit }) {
+  function formModal({ title, body, submit = 'Save', onSubmit, onMount }) {
     modal(`<h2>${esc(title)}</h2><form>${body}<div class="err"></div>
       <div class="actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${esc(submit)}</button></div></form>`,
     (el, close) => {
@@ -110,6 +127,7 @@
           btn.disabled = false;
         }
       });
+      if (onMount) onMount(form);
     });
   }
 
@@ -135,13 +153,15 @@
         <div class="field"><label>Start date</label><input type="date" name="start_date" value="${esc(p.start_date)}"></div>
         <div class="field"><label>Deadline (submission)</label><input type="date" name="due_date" value="${esc(p.due_date)}"></div>
       </div>
+      <div class="field"><label>Project folder on NAS</label><input name="nas_path" value="${esc(p.nas_path)}" placeholder="e.g. \\\\NAS\\Projects\\SE-2401  or  /volume1/Projects/SE-2401"></div>
       <div class="field"><label>Scope / description</label><textarea name="description" placeholder="Scope of work, contract drawings, codes, special requirements…">${esc(p.description)}</textarea></div>`;
   }
 
-  function taskForm(t = {}, { projects } = {}) {
+  function taskForm(t = {}, { projects, packages = [] } = {}) {
     const s = S.meta;
     return `
       ${projects ? `<div class="field"><label>Project *</label><select name="project_id" required><option value="">Select project…</option>${projects.map((p) => `<option value="${p.id}" ${String(p.id) === String(t.project_id) ? 'selected' : ''}>${esc(p.code)} — ${esc(p.name)}</option>`).join('')}</select></div>` : ''}
+      <div class="field"><label>Belongs to</label><select name="package_id">${pkgOptions(packages, t.package_id)}</select></div>
       <div class="field"><label>Title *</label><input name="title" value="${esc(t.title)}" required placeholder="e.g. Model Level 2 framing & connections"></div>
       <div class="row">
         <div class="field"><label>Work type</label><select name="type">${opts(s.taskTypes, t.type || '3D Modeling')}</select></div>
@@ -161,13 +181,21 @@
       <div class="field"><label>Instructions / details</label><textarea name="description" placeholder="Reference drawings, RFIs, revision clouds, checklist…">${esc(t.description)}</textarea></div>`;
   }
 
-  async function newTaskModal({ projectId } = {}) {
+  async function newTaskModal({ projectId, packageId } = {}) {
     const { projects } = await api('/projects');
-    const open = projects.filter((p) => !['Completed', 'Cancelled'].includes(p.status));
+    const open = projects.filter((p) => !['Completed', 'Cancelled'].includes(p.status) || String(p.id) === String(projectId));
     if (!open.length) return toast('Create a project first', true);
+    const packages = projectId ? (await api(`/projects/${projectId}/packages`)).packages : [];
     formModal({
       title: 'New ticket', submit: 'Create ticket',
-      body: taskForm({ project_id: projectId }, { projects: open }),
+      body: taskForm({ project_id: projectId, package_id: packageId }, { projects: open, packages }),
+      onMount: (form) => {
+        // Reload the "Belongs to" choices when the project changes.
+        form.elements.project_id.addEventListener('change', async (e) => {
+          const list = e.target.value ? (await api(`/projects/${e.target.value}/packages`)).packages : [];
+          form.elements.package_id.innerHTML = pkgOptions(list, '');
+        });
+      },
       onSubmit: async (d) => {
         const r = await api('/tasks', { method: 'POST', body: d });
         toast(`${r.key} created`);
@@ -176,10 +204,11 @@
     });
   }
 
-  function editTaskModal(t) {
+  async function editTaskModal(t) {
+    const { packages } = await api(`/projects/${t.project_id}/packages`);
     formModal({
       title: `Edit ${t.key}`,
-      body: taskForm(t),
+      body: taskForm(t, { packages }),
       onSubmit: async (d) => { await api(`/tasks/${t.id}`, { method: 'PUT', body: d }); toast('Ticket updated'); route(); },
     });
   }
@@ -209,6 +238,44 @@
         </div>
         <div class="field"><label>Instructions</label><textarea name="description">${esc(p.description)}</textarea></div>`,
       onSubmit: async (d) => { const r = await api(`/projects/${p.id}/assign-full`, { method: 'POST', body: d }); toast(`${r.key} created`); route(); },
+    });
+  }
+
+  // New work added to an existing project (extra scope, change order, revision…).
+  function packageModal(p, w) {
+    const editing = !!w;
+    w = w || {};
+    formModal({
+      title: editing ? `Edit added work — ${w.name}` : `Add new work — ${p.code}`, submit: editing ? 'Save' : 'Add new work',
+      body: `${editing ? '' : `<p class="muted" style="margin-top:0">Use this when the client sends extra scope, a change order or a revision for this project.
+          It is tracked separately from the original scope so you can see its progress and hours (and bill it).
+          ${['Completed', 'Cancelled', 'On Hold'].includes(p.status) ? `<br><b>This project is ${esc(p.status)} — it will be re-opened as Active.</b>` : ''}</p>`}
+        <div class="row">
+          <div class="field" style="grid-column: span 2"><label>What is the new work? *</label><input name="name" value="${esc(w.name)}" required placeholder="e.g. Canopy extension at Grid 14-16"></div>
+          <div class="field"><label>Client reference</label><input name="reference" value="${esc(w.reference)}" placeholder="CO-03, RFI-12, Rev C…"></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Received on</label><input type="date" name="received_date" value="${esc(w.received_date || today())}"></div>
+          <div class="field"><label>Deadline</label><input type="date" name="due_date" value="${esc(w.due_date)}"></div>
+        </div>
+        <div class="field"><label>Details</label><textarea name="description" placeholder="What changed, reference drawings / emails…">${esc(w.description)}</textarea></div>
+        ${editing ? '' : `<fieldset style="border:1px solid var(--line);border-radius:6px;padding:10px 12px 0;margin:0 0 12px">
+          <legend class="small muted">Optional — assign it straight away as one ticket (or split it into tickets afterwards)</legend>
+          <div class="row">
+            <div class="field"><label>Assign to</label><select name="assignee_id">${userOptions('', { blank: "Don't assign yet" })}</select></div>
+            <div class="field"><label>Work type</label><select name="type">${opts(S.meta.taskTypes, 'Revision')}</select></div>
+            <div class="field"><label>Priority</label><select name="priority">${opts(S.meta.priorities, 'High')}</select></div>
+            <div class="field"><label>Est. hours</label><input type="number" min="0" step="0.5" name="estimated_hours"></div>
+          </div></fieldset>`}`,
+      onSubmit: async (d) => {
+        if (editing) { await api(`/packages/${w.id}`, { method: 'PUT', body: d }); toast('Saved'); }
+        else {
+          const r = await api(`/projects/${p.id}/packages`, { method: 'POST', body: d });
+          toast(r.task ? `New work added — ${r.task.key} created` : 'New work added');
+          location.hash = `#/projects/${p.id}/scope`;
+        }
+        route();
+      },
     });
   }
 
@@ -247,7 +314,7 @@
       ${showAssignee ? '<th>Assignee</th>' : ''}<th>Status</th><th>Priority</th><th>Deadline</th><th>Progress</th><th class="right">Hours</th></tr></thead><tbody>
       ${tasks.map((t) => `<tr class="click" data-href="#/tasks/${t.id}">
         <td class="mono nowrap">${esc(t.key)}</td>
-        <td>${esc(t.title)} ${scopeBadge(t.scope)}${t.area ? `<div class="muted small">${esc(t.area)}</div>` : ''}</td>
+        <td>${esc(t.title)} ${scopeBadge(t.scope)}${pkgBadge(t)}${t.area ? `<div class="muted small">${esc(t.area)}</div>` : ''}</td>
         ${showProject ? `<td class="nowrap">${esc(t.project_code)}</td>` : ''}
         <td class="small">${esc(t.type)}</td>
         ${showAssignee ? `<td class="nowrap">${t.assignee_name ? esc(t.assignee_name) : '<span class="muted">Unassigned</span>'}</td>` : ''}
@@ -384,7 +451,7 @@
         const n = mine(t) || {};
         return `<form class="dayend-task ${n.id ? 'done' : ''}" data-id="${t.id}">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-            <a class="mono" href="#/tasks/${t.id}">${esc(t.key)}</a><b>${esc(t.title)}</b> ${scopeBadge(t.scope)}
+            <a class="mono" href="#/tasks/${t.id}">${esc(t.key)}</a><b>${esc(t.title)}</b> ${scopeBadge(t.scope)}${pkgBadge(t)}
             <span class="muted small">${esc(t.project_code)} · ${esc(t.type)}</span>${statusBadge(t.status)}
             <span class="small">Due ${dueHtml(t.due_date, t.status)}</span>
             ${n.id ? '<span class="badge s-done" style="margin-left:auto">✓ Saved</span>' : ''}</div>
@@ -433,7 +500,7 @@
       <select id="pf" style="width:auto"><option value="open">Open projects</option><option value="all">All projects</option>${opts(S.meta.projectStatuses, '')}</select>
       ${isMgr() ? '<button class="btn primary" id="np">+ New project</button>' : ''}</div>
       <div class="panel">${list.length ? `<div class="table-wrap"><table><thead><tr><th>Code</th><th>Project</th><th>Client</th><th>Lead</th><th>Status</th><th>Deadline</th><th>Tickets</th><th>Progress</th><th class="right">Hours</th></tr></thead><tbody>
-      ${list.map((p) => `<tr class="click" data-href="#/projects/${p.id}"><td class="mono nowrap">${esc(p.code)}</td><td><b>${esc(p.name)}</b>${p.software ? `<div class="small muted">${esc(p.software)}</div>` : ''}</td>
+      ${list.map((p) => `<tr class="click" data-href="#/projects/${p.id}"><td class="mono nowrap">${esc(p.code)}</td><td><b>${esc(p.name)}</b>${p.package_count ? ` <span class="badge addwork">+${p.package_count} added work</span>` : ''}${p.software ? `<div class="small muted">${esc(p.software)}</div>` : ''}</td>
         <td>${esc(p.client || '')}</td><td class="nowrap">${esc(p.lead_name || '—')}</td><td>${statusBadge(p.status)}</td>
         <td class="nowrap">${dueHtml(p.due_date, p.status === 'Completed' ? 'Done' : '')}</td>
         <td class="nowrap">${p.done_count}/${p.task_count} done${p.overdue_count ? ` <span class="badge p-urgent">${p.overdue_count} late</span>` : ''}</td>
@@ -448,21 +515,54 @@
   async function projectPage(id, tab = 'board') {
     const d = await api(`/projects/${id}?today=${today()}`);
     const p = d.project;
-    const tabs = [['board', 'Board'], ['list', 'Tickets'], ['notes', 'Day-end notes'], ['activity', 'Activity'], ['details', 'Details']];
+    const tabs = [['board', 'Board'], ['list', 'Tickets'], ['scope', `Scope &amp; added work${d.packages.length ? ` (${d.packages.length})` : ''}`],
+      ['notes', 'Day-end notes'], ['activity', 'Activity'], ['details', 'Details']];
+    // Board / list can be narrowed to the original scope or one piece of added work.
+    const fkey = `pkgFilter_${p.id}`;
+    let pf = sessionStorage[fkey] || '';
+    if (pf && pf !== 'original' && !d.packages.some((w) => String(w.id) === pf)) pf = '';
+    const shown = d.tasks.filter((t) => !pf || (pf === 'original' ? !t.package_id : String(t.package_id) === pf));
+    const pkgFilter = d.packages.length ? `<div class="filters"><select id="pkf" style="width:auto"><option value="">All work</option>
+      <option value="original" ${pf === 'original' ? 'selected' : ''}>Original scope only</option>
+      ${d.packages.map((w) => `<option value="${w.id}" ${String(w.id) === pf ? 'selected' : ''}>+ ${esc(w.name)}</option>`).join('')}</select></div>` : '';
     let body = '';
     if (tab === 'board') {
-      body = `<div class="board">${S.meta.taskStatuses.map((s) => {
-        const ts = d.tasks.filter((t) => t.status === s);
+      body = pkgFilter + `<div class="board">${S.meta.taskStatuses.map((s) => {
+        const ts = shown.filter((t) => t.status === s);
         return `<div class="col" data-status="${esc(s)}"><h3><span>${esc(s)}</span><span>${ts.length}</span></h3>
           ${ts.map((t) => `<div class="card" data-id="${t.id}" draggable="${isMgr() || t.assignee_id === S.user.id}">
             <div class="k">${esc(t.key)} · ${esc(t.type)}</div><div class="t">${esc(t.title)}</div>
             ${t.area ? `<div class="small muted" style="margin-bottom:6px">${esc(t.area)}</div>` : ''}
-            <div class="m">${scopeBadge(t.scope)}${prioBadge(t.priority)}<span>${t.assignee_name ? esc(t.assignee_name) : '<i>Unassigned</i>'}</span></div>
+            <div class="m">${scopeBadge(t.scope)}${pkgBadge(t)}${prioBadge(t.priority)}<span>${t.assignee_name ? esc(t.assignee_name) : '<i>Unassigned</i>'}</span></div>
             <div class="m" style="margin-top:6px"><span>${dueHtml(t.due_date, t.status)}</span><span style="margin-left:auto">${hrs(t.hours_logged)}</span></div>
             <div style="margin-top:6px">${bar(t.progress)}</div></div>`).join('')}</div>`;
       }).join('')}</div>`;
     } else if (tab === 'list') {
-      body = `<div class="panel">${taskTable(d.tasks, { showProject: false })}</div>`;
+      body = pkgFilter + `<div class="panel">${taskTable(shown, { showProject: false })}</div>`;
+    } else if (tab === 'scope') {
+      const sum = (ts) => ({
+        n: ts.length, done: ts.filter((t) => t.status === 'Done').length,
+        prog: ts.length ? Math.round(ts.reduce((a, t) => a + (Number(t.progress) || 0), 0) / ts.length) : 0,
+        hrs: ts.reduce((a, t) => a + (Number(t.hours_logged) || 0), 0), est: ts.reduce((a, t) => a + (Number(t.estimated_hours) || 0), 0),
+      });
+      const rowHtml = (label, sub, ts, w) => {
+        const x = sum(ts);
+        return `<tr><td><b>${label}</b>${sub ? `<div class="small muted">${sub}</div>` : ''}</td>
+          <td class="nowrap">${w ? esc(fmtDate(w.received_date) || '—') : esc(fmtDate(p.start_date) || '—')}</td>
+          <td class="nowrap">${w ? dueHtml(w.due_date, x.n && x.done === x.n ? 'Done' : '') : dueHtml(p.due_date, p.status === 'Completed' ? 'Done' : '')}</td>
+          <td class="nowrap">${x.done}/${x.n} done</td><td>${bar(x.prog)}<div class="small muted">${x.prog}%</div></td>
+          <td class="right nowrap">${hrs(x.hrs)}${x.est ? `<span class="muted"> / ${hrs(x.est)}</span>` : ''}</td>
+          <td class="right nowrap">${isMgr() ? `<button class="btn sm" data-addt="${w ? w.id : ''}">+ Ticket</button>` : ''}
+            ${isMgr() && w ? `<button class="btn sm" data-editw="${w.id}">Edit</button><button class="btn sm danger" data-delw="${w.id}">Delete</button>` : ''}</td></tr>`;
+      };
+      body = `<div class="panel"><div style="display:flex;align-items:center;margin-bottom:12px"><h2 style="margin:0">Scope &amp; added work</h2><div class="spacer" style="flex:1"></div>
+          ${isMgr() ? '<button class="btn primary" id="aw2">+ Add new work</button>' : ''}</div>
+        <p class="muted small" style="margin-top:0">New work the client sends after the project starts (extra scope, change orders, revisions) is tracked here separately from the original scope.</p>
+        <div class="table-wrap"><table><thead><tr><th>Work</th><th>Received</th><th>Deadline</th><th>Tickets</th><th>Progress</th><th class="right">Hours</th><th></th></tr></thead><tbody>
+        ${rowHtml('Original scope', '', d.tasks.filter((t) => !t.package_id), null)}
+        ${d.packages.map((w) => rowHtml(`+ ${esc(w.name)}`, [w.reference ? `Ref: ${esc(w.reference)}` : '', w.description ? esc(w.description) : ''].filter(Boolean).join(' · '),
+          d.tasks.filter((t) => t.package_id === w.id), w)).join('')}
+        </tbody></table></div></div>`;
     } else if (tab === 'notes') {
       body = `<div class="panel">${d.notes.length ? d.notes.map((n) => noteHtml(n, { showTask: true })).join('') : '<div class="empty">No day-end notes yet</div>'}</div>`;
     } else if (tab === 'activity') {
@@ -473,14 +573,16 @@
         <div>Location</div><div>${esc(p.location || '—')}</div><div>Software</div><div>${esc(p.software || '—')}</div>
         <div>Lead</div><div>${esc(p.lead_name || '—')}</div><div>Status</div><div>${statusBadge(p.status)}</div>
         <div>Start</div><div>${esc(fmtDate(p.start_date) || '—')}</div><div>Deadline</div><div>${dueHtml(p.due_date, p.status === 'Completed' ? 'Done' : '')}</div>
+        <div>NAS folder</div><div>${p.nas_path ? `<span class="mono">${esc(p.nas_path)}</span> <button class="btn sm" data-copy="${esc(p.nas_path)}">Copy</button>` : '—'}</div>
         <div>Scope</div><div class="pre">${esc(p.description || '—')}</div></div></div>`;
     }
 
     const m = shell('projects', `<div class="crumbs"><a href="#/projects">Projects</a> / ${esc(p.code)}</div>
       <div class="page-head"><div><h1>${esc(p.name)}</h1>
-        <div class="muted">${esc(p.code)}${p.client ? ' · ' + esc(p.client) : ''}${p.lead_name ? ' · Lead: ' + esc(p.lead_name) : ''} · Deadline ${dueHtml(p.due_date, p.status === 'Completed' ? 'Done' : '')}</div></div>
+        <div class="muted">${esc(p.code)}${p.client ? ' · ' + esc(p.client) : ''}${p.lead_name ? ' · Lead: ' + esc(p.lead_name) : ''} · Deadline ${dueHtml(p.due_date, p.status === 'Completed' ? 'Done' : '')}</div>
+        ${p.nas_path ? `<div class="small" style="margin-top:4px">📁 <span class="mono">${esc(p.nas_path)}</span> <a href="#" data-copy="${esc(p.nas_path)}">copy path</a></div>` : ''}</div>
         ${statusBadge(p.status)}<div class="spacer"></div>
-        ${isMgr() ? `<button class="btn" id="ep">Edit</button><button class="btn" id="af">Assign whole project</button><button class="btn primary" id="nt">+ Add part ticket</button>` : ''}
+        ${isMgr() ? `<button class="btn" id="ep">Edit</button><button class="btn" id="af">Assign whole project</button><button class="btn" id="aw">+ Add new work</button><button class="btn primary" id="nt">+ Add part ticket</button>` : ''}
         ${isAdmin() ? '<button class="btn danger" id="dp">Delete</button>' : ''}</div>
       <div class="stats">
         <div class="stat"><div class="v">${p.done_count}/${p.task_count}</div><div class="l">Tickets done</div></div>
@@ -491,6 +593,17 @@
 
     $('#ep', m)?.addEventListener('click', () => editProjectModal(p));
     $('#af', m)?.addEventListener('click', () => assignFullModal(p));
+    $('#aw', m)?.addEventListener('click', () => packageModal(p));
+    $('#aw2', m)?.addEventListener('click', () => packageModal(p));
+    $('#pkf', m)?.addEventListener('change', (e) => { sessionStorage[fkey] = e.target.value; route(); });
+    $$('[data-copy]', m).forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); copyText(b.dataset.copy); }));
+    $$('[data-addt]', m).forEach((b) => b.addEventListener('click', () => newTaskModal({ projectId: p.id, packageId: b.dataset.addt })));
+    $$('[data-editw]', m).forEach((b) => b.addEventListener('click', () => packageModal(p, d.packages.find((w) => String(w.id) === b.dataset.editw))));
+    $$('[data-delw]', m).forEach((b) => b.addEventListener('click', async () => {
+      const w = d.packages.find((x) => String(x.id) === b.dataset.delw);
+      if (!confirm(`Remove added work "${w.name}"?`)) return;
+      try { await api(`/packages/${w.id}`, { method: 'DELETE' }); toast('Removed'); route(); } catch (err) { toast(err.message, true); }
+    }));
     $('#nt', m)?.addEventListener('click', () => newTaskModal({ projectId: p.id }));
     $('#dp', m)?.addEventListener('click', async () => {
       if (!confirm(`Delete project ${p.code} and ALL its tickets and notes? This cannot be undone.`)) return;
@@ -547,7 +660,7 @@
     const canNote = isMgr() || mine;
     const myToday = d.notes.find((n) => n.user_id === S.user.id && n.note_date === today());
     const m = shell('tasks', `<div class="crumbs"><a href="#/projects/${t.project_id}">${esc(t.project_code)} — ${esc(t.project_name)}</a> / ${esc(t.key)}</div>
-      <div class="page-head"><div><h1>${esc(t.title)}</h1><div class="muted mono">${esc(t.key)}</div></div>${scopeBadge(t.scope)}<div class="spacer"></div>
+      <div class="page-head"><div><h1>${esc(t.title)}</h1><div class="muted mono">${esc(t.key)}</div></div>${scopeBadge(t.scope)}${pkgBadge(t)}<div class="spacer"></div>
         ${canNote ? `<button class="btn primary" id="dn">${myToday ? 'Edit today\'s note' : '+ Day-end note'}</button>` : ''}
         ${isMgr() ? '<button class="btn" id="et">Edit</button><button class="btn danger" id="dt">Delete</button>' : ''}</div>
       <div class="grid side-col"><div>
@@ -566,6 +679,7 @@
           <div>Priority</div><div>${prioBadge(t.priority)}</div>
           <div>Type</div><div>${esc(t.type)}</div>
           <div>Scope</div><div>${t.scope === 'Full' ? 'Full project' : 'Part of project'}</div>
+          <div>Belongs to</div><div>${t.package_name ? `<a href="#/projects/${t.project_id}/scope">+ ${esc(t.package_name)}</a> <span class="small muted">(added work)</span>` : 'Original scope'}</div>
           <div>Area / seq.</div><div>${esc(t.area || '—')}</div>
           <div>Start</div><div>${esc(fmtDate(t.start_date) || '—')}</div>
           <div>Deadline</div><div>${dueHtml(t.due_date, t.status)}</div>
@@ -616,29 +730,40 @@
     } else {
       const from = sessionStorage.tsFrom || localDate(new Date(Date.now() - 6 * 86400000));
       const to = sessionStorage.tsTo || today();
-      const d = await api(`/reports/timesheet?from=${from}&to=${to}`);
+      const group = sessionStorage.tsGroup || 'engineer';
+      const d = await api(`/reports/timesheet?from=${from}&to=${to}&group=${group}`);
       const total = d.rows.reduce((s, r) => s + r.hours, 0);
+      const byPkg = group === 'package';
       body = `<div class="filters"><label style="margin:auto 0">From</label><input type="date" id="tf1" value="${esc(from)}" style="width:auto">
         <label style="margin:auto 0">To</label><input type="date" id="tf2" value="${esc(to)}" style="width:auto">
-        <a class="btn" href="/api/reports/timesheet?from=${from}&to=${to}&format=csv">Download CSV</a></div>
-        <div class="panel">${d.rows.length ? `<table><thead><tr><th>Engineer</th><th>Project</th><th class="right">Entries</th><th class="right">Hours</th></tr></thead><tbody>
-          ${d.rows.map((r) => `<tr><td>${esc(r.user_name)}</td><td>${esc(r.project_code)} — ${esc(r.project_name)}</td><td class="right">${r.entries}</td><td class="right">${hrs(r.hours)}</td></tr>`).join('')}
-          <tr><td colspan="3"><b>Total</b></td><td class="right"><b>${hrs(total)}</b></td></tr></tbody></table>` : '<div class="empty">No hours logged in this period</div>'}</div>`;
+        <select id="tfg" style="width:auto"><option value="engineer">By engineer &amp; project</option><option value="package" ${byPkg ? 'selected' : ''}>By project &amp; added work (for billing)</option></select>
+        <a class="btn" href="/api/reports/timesheet?from=${from}&to=${to}&group=${group}&format=csv">Download CSV</a></div>
+        <div class="panel">${d.rows.length ? `<table><thead><tr>${byPkg ? '<th>Project</th><th>Work</th><th>Reference</th>' : '<th>Engineer</th><th>Project</th><th></th>'}<th class="right">Entries</th><th class="right">Hours</th></tr></thead><tbody>
+          ${d.rows.map((r) => byPkg
+            ? `<tr><td>${esc(r.project_code)} — ${esc(r.project_name)}</td><td>${r.package_name === 'Original scope' ? 'Original scope' : `<span class="badge addwork">+ ${esc(r.package_name)}</span>`}</td><td>${esc(r.package_ref || '')}</td><td class="right">${r.entries}</td><td class="right">${hrs(r.hours)}</td></tr>`
+            : `<tr><td>${esc(r.user_name)}</td><td>${esc(r.project_code)} — ${esc(r.project_name)}</td><td></td><td class="right">${r.entries}</td><td class="right">${hrs(r.hours)}</td></tr>`).join('')}
+          <tr><td colspan="4"><b>Total</b></td><td class="right"><b>${hrs(total)}</b></td></tr></tbody></table>` : '<div class="empty">No hours logged in this period</div>'}</div>`;
     }
     const m = shell('reports', `<div class="page-head"><h1>Reports</h1></div>
       <div class="tabs"><a href="#/reports/daily" class="${tab === 'daily' ? 'active' : ''}">Daily report</a><a href="#/reports/timesheet" class="${tab === 'timesheet' ? 'active' : ''}">Timesheet</a></div>${body}`);
     $('#rd', m)?.addEventListener('change', (e) => { sessionStorage.reportDate = e.target.value; route(); });
     $('#tf1', m)?.addEventListener('change', (e) => { sessionStorage.tsFrom = e.target.value; route(); });
     $('#tf2', m)?.addEventListener('change', (e) => { sessionStorage.tsTo = e.target.value; route(); });
+    $('#tfg', m)?.addEventListener('change', (e) => { sessionStorage.tsGroup = e.target.value; route(); });
   }
 
   async function teamPage() {
     await loadUsers();
+    const bk = isAdmin() ? await api('/admin/backups').catch(() => null) : null;
     const m = shell('team', `<div class="page-head"><h1>Team</h1><div class="spacer"></div>${isAdmin() ? '<button class="btn primary" id="nu">+ Add member</button>' : ''}</div>
       <div class="panel"><table><thead><tr><th>Name</th><th>Designation</th><th>Email</th><th>Role</th><th class="right">Open tickets</th><th></th></tr></thead><tbody>
       ${S.users.map((u) => `<tr style="${u.active ? '' : 'opacity:.5'}"><td><a href="#/tasks" data-user="${u.id}">${esc(u.name)}</a>${u.active ? '' : ' <span class="badge">inactive</span>'}</td>
         <td>${esc(u.designation || '')}</td><td>${esc(u.email)}</td><td>${esc(u.role)}</td><td class="right">${u.open_tasks}</td>
-        <td class="right">${isAdmin() ? `<button class="btn sm" data-edit="${u.id}">Edit</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`);
+        <td class="right">${isAdmin() ? `<button class="btn sm" data-edit="${u.id}">Edit</button>` : ''}</td></tr>`).join('')}</tbody></table></div>
+      ${bk ? `<div class="panel"><div style="display:flex;align-items:center;gap:8px"><h2 style="margin:0">Database backups</h2><span style="flex:1"></span><button class="btn sm" id="bkn">Back up now</button></div>
+        <p class="small muted">A copy is saved automatically once a day to <span class="mono">${esc(bk.dir)}</span>. Make sure your NAS also backs up this folder (Hyper Backup, snapshots, USB/cloud).</p>
+        ${bk.backups.length ? `<table><thead><tr><th>File</th><th>Saved</th><th class="right">Size</th></tr></thead><tbody>${bk.backups.slice(0, 10).map((b) => `<tr><td class="mono">${esc(b.name)}</td><td>${esc(fmtDateTime(b.created))}</td><td class="right">${Math.ceil(b.size / 1024)} KB</td></tr>`).join('')}</tbody></table>` : '<div class="empty">No backups yet</div>'}</div>` : ''}`);
+    $('#bkn', m)?.addEventListener('click', async () => { try { await api('/admin/backups', { method: 'POST' }); toast('Backup saved'); route(); } catch (e) { toast(e.message, true); } });
     $$('[data-user]', m).forEach((a) => a.addEventListener('click', () => { sessionStorage.taskFilters = JSON.stringify({ assignee: a.dataset.user, status: 'open' }); }));
     const userForm = (u = {}) => `<div class="row"><div class="field"><label>Full name *</label><input name="name" value="${esc(u.name)}" required></div>
         <div class="field"><label>Designation</label><input name="designation" value="${esc(u.designation)}" placeholder="Detailer, Modeler, Checker…"></div></div>

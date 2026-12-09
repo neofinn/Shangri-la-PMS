@@ -22,9 +22,9 @@ tx(() => {
   const e4 = addUser('Suresh Babu', 'suresh@shangrila.local', 'engineer', 'Drafter (AutoCAD)');
 
   const addProject = (code, name, client, location, software, lead, start, due, description) => Number(db.prepare(
-    `INSERT INTO projects (code, name, client, location, software, lead_id, start_date, due_date, description, created_by)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
-  ).run(code, name, client, location, software, lead, start, due, description, mgr).lastInsertRowid);
+    `INSERT INTO projects (code, name, client, location, software, lead_id, start_date, due_date, description, nas_path, created_by)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(code, name, client, location, software, lead, start, due, description, `\\\\NAS\\Projects\\${code}`, mgr).lastInsertRowid);
 
   let seqs = {};
   const addTask = (pid, code, t) => {
@@ -63,6 +63,15 @@ tx(() => {
   const t6 = addTask(p3, 'SE-2398', { title: 'Incorporate Rev B changes - Level 3', type: 'Revision', area: 'Level 3, Grid D-H', status: 'In Progress', priority: 'High', assignee: e1, due: day(4), est: 20, progress: 50 });
   addTask(p3, 'SE-2398', { title: 'RFI: beam elevation conflict at grid F/7', type: 'RFI', status: 'On Hold', assignee: e3, due: day(2) });
   addTask(p3, 'SE-2398', { title: 'Phase 2 GA drawings', type: 'GA Drawings', status: 'Done', assignee: e4, due: day(-6), est: 30, progress: 100 });
+
+  // New work received after the project started (tracked separately from the original scope).
+  const w1 = Number(db.prepare(`INSERT INTO work_packages (project_id, name, reference, description, received_date, due_date, created_by)
+    VALUES (?,?,?,?,?,?,?)`).run(p1, 'Mezzanine stair & handrails', 'CO-02', 'Client added a steel stair with handrails from mezzanine to ground floor (email 05-Dec).',
+    day(-3), day(10), mgr).lastInsertRowid);
+  const t7 = addTask(p1, 'SE-2401', { title: 'Model stair stringers, treads & handrails', type: '3D Modeling', area: 'Grid C/12-13', status: 'In Progress', priority: 'High', assignee: e2, due: day(7), est: 14, progress: 20 });
+  const t8 = addTask(p1, 'SE-2401', { title: 'Stair shop drawings', type: 'Shop Drawings', status: 'To Do', assignee: e4, due: day(10), est: 10 });
+  db.prepare('UPDATE tasks SET package_id = ? WHERE id IN (?, ?)').run(w1, t7, t8);
+  note(t7, e2, -1, 3, 20, 'Stair stringers modeled, treads in progress.', 'Handrails and landing connection.');
 
   note(t1, e1, -2, 8, 50, 'Modeled frames on grid 1-5 including haunch connections.', 'Continue grid 6-8, add X-bracing.');
   note(t1, e1, -1, 8.5, 65, 'Completed frames on grid 6-8. Started rod bracing at roof level.', 'Finish wall bracing, clash check.', 'Base plate size at grid 8 not clear on contract drawing S-201 - need confirmation.');

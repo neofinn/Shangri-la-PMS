@@ -3,11 +3,14 @@
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
-const { db, hashPassword, verifyPassword, tx } = require('./db');
+const { db, hashPassword, verifyPassword, tx, localDate, backup, listBackups, startBackups, BACKUP_DIR } = require('./db');
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Health check for Docker / NAS container managers.
+app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 const SESSION_DAYS = 14;
 const TASK_STATUSES = ['To Do', 'In Progress', 'In Review', 'On Hold', 'Done'];
@@ -29,7 +32,7 @@ const wrap = (fn) => (req, res, next) => {
 const str = (v) => (v === undefined || v === null ? null : String(v).trim() || null);
 const num = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
 const isDate = (v) => v == null || /^\d{4}-\d{2}-\d{2}$/.test(v);
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => localDate();
 const isManager = (u) => u.role === 'admin' || u.role === 'manager';
 
 function parseCookies(header = '') {
@@ -141,7 +144,8 @@ const PROJECT_SELECT = `SELECT p.*, l.name AS lead_name,
   (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status != 'Done' AND t.due_date < ?) AS overdue_count,
   (SELECT COALESCE(SUM(n.hours),0) FROM daily_notes n JOIN tasks t ON t.id = n.task_id WHERE t.project_id = p.id) AS hours_logged,
   (SELECT COALESCE(SUM(t.estimated_hours),0) FROM tasks t WHERE t.project_id = p.id) AS hours_estimated,
-  (SELECT ROUND(AVG(t.progress)) FROM tasks t WHERE t.project_id = p.id) AS progress
+  (SELECT ROUND(AVG(t.progress)) FROM tasks t WHERE t.project_id = p.id) AS progress,
+  (SELECT COUNT(*) FROM work_packages w WHERE w.project_id = p.id) AS package_count
   FROM projects p LEFT JOIN users l ON l.id = p.lead_id`;
 
 app.get('/api/projects', wrap((req) => {
@@ -162,9 +166,9 @@ app.post('/api/projects', requireManager, wrap((req) => {
   if (!/^[A-Za-z0-9-_.]+$/.test(code)) fail(400, 'Project code may only contain letters, numbers, - _ .');
   validateProject(b);
   if (db.prepare('SELECT 1 FROM projects WHERE code = ?').get(code)) fail(400, 'Project code already exists');
-  const r = db.prepare(`INSERT INTO projects (code, name, client, location, description, software, status, lead_id, start_date, due_date, created_by)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(code.toUpperCase(), name, str(b.client), str(b.location), str(b.description), str(b.software),
-    b.status || 'Active', num(b.lead_id), str(b.start_date), str(b.due_date), req.user.id);
+  const r = db.prepare(`INSERT INTO projects (code, name, client, location, description, software, status, lead_id, start_date, due_date, nas_path, created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(code.toUpperCase(), name, str(b.client), str(b.location), str(b.description), str(b.software),
+    b.status || 'Active', num(b.lead_id), str(b.start_date), str(b.due_date), str(b.nas_path), req.user.id);
   const id = Number(r.lastInsertRowid);
   logActivity({ project_id: id, user_id: req.user.id, action: `created project ${code.toUpperCase()}` });
   return { id };
@@ -173,17 +177,19 @@ app.post('/api/projects', requireManager, wrap((req) => {
 app.get('/api/projects/:id', wrap((req) => {
   const today = isDate(req.query.today) && req.query.today ? req.query.today : todayStr();
   const project = db.prepare(`${PROJECT_SELECT} WHERE p.id = ?`).get(today, req.params.id) || fail(404, 'Project not found');
-  const tasks = db.prepare(`SELECT t.*, a.name AS assignee_name,
+  const tasks = db.prepare(`SELECT t.*, a.name AS assignee_name, w.name AS package_name,
       (SELECT COALESCE(SUM(hours),0) FROM daily_notes n WHERE n.task_id = t.id) AS hours_logged,
       (SELECT MAX(note_date) FROM daily_notes n WHERE n.task_id = t.id) AS last_note_date
-    FROM tasks t LEFT JOIN users a ON a.id = t.assignee_id WHERE t.project_id = ? ORDER BY t.id`).all(project.id);
+    FROM tasks t LEFT JOIN users a ON a.id = t.assignee_id LEFT JOIN work_packages w ON w.id = t.package_id
+    WHERE t.project_id = ? ORDER BY t.id`).all(project.id);
   const activity = db.prepare(`SELECT ac.*, u.name AS user_name, t.key AS task_key FROM activity ac
     LEFT JOIN users u ON u.id = ac.user_id LEFT JOIN tasks t ON t.id = ac.task_id
     WHERE ac.project_id = ? ORDER BY ac.id DESC LIMIT 30`).all(project.id);
   const notes = db.prepare(`SELECT n.*, u.name AS user_name, t.key AS task_key, t.title AS task_title FROM daily_notes n
     JOIN tasks t ON t.id = n.task_id JOIN users u ON u.id = n.user_id
     WHERE t.project_id = ? ORDER BY n.note_date DESC, n.id DESC LIMIT 50`).all(project.id);
-  return { project, tasks, activity, notes };
+  const packages = packagesFor(project.id);
+  return { project, tasks, activity, notes, packages };
 }));
 
 app.put('/api/projects/:id', requireManager, wrap((req) => {
@@ -191,8 +197,8 @@ app.put('/api/projects/:id', requireManager, wrap((req) => {
   const b = { ...p, ...req.body };
   if (!str(b.name)) fail(400, 'Project name is required');
   validateProject(b);
-  db.prepare(`UPDATE projects SET name=?, client=?, location=?, description=?, software=?, status=?, lead_id=?, start_date=?, due_date=? WHERE id=?`)
-    .run(str(b.name), str(b.client), str(b.location), str(b.description), str(b.software), b.status, num(b.lead_id), str(b.start_date), str(b.due_date), p.id);
+  db.prepare(`UPDATE projects SET name=?, client=?, location=?, description=?, software=?, status=?, lead_id=?, start_date=?, due_date=?, nas_path=? WHERE id=?`)
+    .run(str(b.name), str(b.client), str(b.location), str(b.description), str(b.software), b.status, num(b.lead_id), str(b.start_date), str(b.due_date), str(b.nas_path), p.id);
   if (b.status !== p.status) logActivity({ project_id: p.id, user_id: req.user.id, action: `changed project status ${p.status} → ${b.status}` });
   else logActivity({ project_id: p.id, user_id: req.user.id, action: 'updated project details' });
   return { ok: true };
@@ -212,31 +218,40 @@ function validateTask(b) {
   if (!isDate(str(b.due_date)) || !isDate(str(b.start_date))) fail(400, 'Dates must be YYYY-MM-DD');
   if (b.assignee_id && !db.prepare('SELECT 1 FROM users WHERE id = ? AND active = 1').get(b.assignee_id)) fail(400, 'Assignee not found');
   if (b.progress != null && (isNaN(b.progress) || b.progress < 0 || b.progress > 100)) fail(400, 'Progress must be 0-100');
+  if (num(b.package_id) && !db.prepare('SELECT 1 FROM work_packages WHERE id = ? AND project_id = ?').get(num(b.package_id), b.project_id)) {
+    fail(400, 'That work package belongs to a different project');
+  }
 }
 
 function createTask(b, user) {
   const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(b.project_id) || fail(400, 'Project not found');
+  return tx(() => createTaskInTx(b, user, project));
+}
+
+function createTaskInTx(b, user, project) {
   const title = str(b.title);
   if (!title) fail(400, 'Title is required');
+  b = { ...b, project_id: project.id };
   validateTask(b);
-  return tx(() => {
+  {
     db.prepare('UPDATE projects SET task_seq = task_seq + 1 WHERE id = ?').run(project.id);
     const seq = db.prepare('SELECT task_seq FROM projects WHERE id = ?').get(project.id).task_seq;
     const key = `${project.code}-${seq}`;
-    const r = db.prepare(`INSERT INTO tasks (project_id, key, title, description, type, scope, area, status, priority, assignee_id, reporter_id, start_date, due_date, estimated_hours)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(project.id, key, title, str(b.description), str(b.type) || 'Other', b.scope || 'Part',
+    const r = db.prepare(`INSERT INTO tasks (project_id, package_id, key, title, description, type, scope, area, status, priority, assignee_id, reporter_id, start_date, due_date, estimated_hours)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(project.id, num(b.package_id), key, title, str(b.description), str(b.type) || 'Other', b.scope || 'Part',
       str(b.area), b.status || 'To Do', b.priority || 'Medium', num(b.assignee_id), user.id, str(b.start_date), str(b.due_date), num(b.estimated_hours));
     const id = Number(r.lastInsertRowid);
     const assignee = b.assignee_id ? db.prepare('SELECT name FROM users WHERE id = ?').get(b.assignee_id) : null;
     logActivity({ project_id: project.id, task_id: id, user_id: user.id, action: `created ${key}${assignee ? ` and assigned to ${assignee.name}` : ''}` });
     return { id, key };
-  });
+  }
 }
 
-const TASK_LIST_SELECT = `SELECT t.*, a.name AS assignee_name, p.code AS project_code, p.name AS project_name,
+const TASK_LIST_SELECT = `SELECT t.*, a.name AS assignee_name, p.code AS project_code, p.name AS project_name, w.name AS package_name,
   (SELECT COALESCE(SUM(hours),0) FROM daily_notes n WHERE n.task_id = t.id) AS hours_logged,
   (SELECT MAX(note_date) FROM daily_notes n WHERE n.task_id = t.id) AS last_note_date
-  FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN users a ON a.id = t.assignee_id`;
+  FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN users a ON a.id = t.assignee_id
+  LEFT JOIN work_packages w ON w.id = t.package_id`;
 
 app.get('/api/tasks', wrap((req) => {
   const where = [], params = [];
@@ -248,6 +263,8 @@ app.get('/api/tasks', wrap((req) => {
   if (q.status === 'open') where.push("t.status != 'Done'");
   else if (q.status) { where.push('t.status = ?'); params.push(q.status); }
   if (q.type) { where.push('t.type = ?'); params.push(q.type); }
+  if (q.package === 'original') where.push('t.package_id IS NULL');
+  else if (q.package) { where.push('t.package_id = ?'); params.push(Number(q.package)); }
   if (q.q) { where.push('(t.title LIKE ? OR t.key LIKE ? OR t.description LIKE ? OR t.area LIKE ?)'); const s = `%${q.q}%`; params.push(s, s, s, s); }
   const sql = `${TASK_LIST_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY t.status = 'Done', t.due_date IS NULL, t.due_date, CASE t.priority WHEN 'Urgent' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END LIMIT 500`;
@@ -294,15 +311,16 @@ app.put('/api/tasks/:id', wrap((req) => {
     const extra = Object.keys(b).filter((k) => !allowed.includes(k));
     if (extra.length) fail(403, `Engineers can only change status and progress`);
   }
-  const next = { ...t, ...b };
+  const next = { ...t, ...b, project_id: t.project_id };
   if (!str(next.title)) fail(400, 'Title is required');
   validateTask(next);
   if (next.status === 'Done' && b.progress === undefined) next.progress = 100;
   const completed_at = next.status === 'Done' ? (t.completed_at || new Date().toISOString()) : null;
   db.prepare(`UPDATE tasks SET title=?, description=?, type=?, scope=?, area=?, status=?, priority=?, assignee_id=?, start_date=?, due_date=?,
-      estimated_hours=?, progress=?, completed_at=?, updated_at=datetime('now') WHERE id=?`)
+      estimated_hours=?, progress=?, completed_at=?, package_id=?, updated_at=datetime('now') WHERE id=?`)
     .run(str(next.title), str(next.description), str(next.type) || 'Other', next.scope, str(next.area), next.status, next.priority,
-      num(next.assignee_id), str(next.start_date), str(next.due_date), num(next.estimated_hours), Number(next.progress) || 0, completed_at, t.id);
+      num(next.assignee_id), str(next.start_date), str(next.due_date), num(next.estimated_hours), Number(next.progress) || 0, completed_at,
+      num(next.package_id), t.id);
 
   const changes = [];
   if (t.status !== next.status) changes.push(`moved status ${t.status} → ${next.status}`);
@@ -322,6 +340,64 @@ app.delete('/api/tasks/:id', requireManager, wrap((req) => {
   const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id) || fail(404, 'Task not found');
   db.prepare('DELETE FROM tasks WHERE id = ?').run(t.id);
   logActivity({ project_id: t.project_id, user_id: req.user.id, action: `deleted ${t.key} (${t.title})` });
+  return { ok: true };
+}));
+
+// ---------- work packages (new work added to an existing project) ----------
+function packagesFor(projectId) {
+  return db.prepare(`SELECT w.*, u.name AS created_by_name FROM work_packages w LEFT JOIN users u ON u.id = w.created_by
+    WHERE w.project_id = ? ORDER BY w.id`).all(projectId);
+}
+
+function validatePackage(b) {
+  if (!str(b.name)) fail(400, 'Give the new work a name');
+  if (!isDate(str(b.received_date)) || !isDate(str(b.due_date))) fail(400, 'Dates must be YYYY-MM-DD');
+}
+
+app.get('/api/projects/:id/packages', wrap((req) => ({ packages: packagesFor(Number(req.params.id)) })));
+
+app.post('/api/projects/:id/packages', requireManager, wrap((req) => {
+  const p = db.prepare('SELECT * FROM projects WHERE id = ?').get(req.params.id) || fail(404, 'Project not found');
+  const b = req.body || {};
+  validatePackage(b);
+  if (b.assignee_id && !db.prepare('SELECT 1 FROM users WHERE id = ? AND active = 1').get(b.assignee_id)) fail(400, 'Assignee not found');
+  return tx(() => {
+    const r = db.prepare(`INSERT INTO work_packages (project_id, name, reference, description, received_date, due_date, created_by)
+      VALUES (?,?,?,?,?,?,?)`).run(p.id, str(b.name), str(b.reference), str(b.description), str(b.received_date) || todayStr(), str(b.due_date), req.user.id);
+    const id = Number(r.lastInsertRowid);
+    logActivity({ project_id: p.id, user_id: req.user.id, action: `added new work "${str(b.name)}"${str(b.reference) ? ` (ref ${str(b.reference)})` : ''}` });
+    // New work re-opens a finished project.
+    if (['Completed', 'Cancelled', 'On Hold'].includes(p.status)) {
+      db.prepare("UPDATE projects SET status = 'Active' WHERE id = ?").run(p.id);
+      logActivity({ project_id: p.id, user_id: req.user.id, action: `re-opened project (${p.status} → Active) for new work` });
+    }
+    let task = null;
+    if (b.assignee_id) {
+      task = createTaskInTx({
+        project_id: p.id, package_id: id, title: str(b.name), description: str(b.description), type: str(b.type) || 'Other',
+        assignee_id: b.assignee_id, due_date: str(b.due_date), priority: b.priority || 'Medium', estimated_hours: b.estimated_hours,
+      }, req.user, p);
+    }
+    return { id, task };
+  });
+}));
+
+app.put('/api/packages/:id', requireManager, wrap((req) => {
+  const w = db.prepare('SELECT * FROM work_packages WHERE id = ?').get(req.params.id) || fail(404, 'Work package not found');
+  const b = { ...w, ...req.body };
+  validatePackage(b);
+  db.prepare('UPDATE work_packages SET name=?, reference=?, description=?, received_date=?, due_date=? WHERE id=?')
+    .run(str(b.name), str(b.reference), str(b.description), str(b.received_date), str(b.due_date), w.id);
+  logActivity({ project_id: w.project_id, user_id: req.user.id, action: `updated new work "${str(b.name)}"` });
+  return { ok: true };
+}));
+
+app.delete('/api/packages/:id', requireManager, wrap((req) => {
+  const w = db.prepare('SELECT * FROM work_packages WHERE id = ?').get(req.params.id) || fail(404, 'Work package not found');
+  const n = db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE package_id = ?').get(w.id).n;
+  if (n) fail(400, `It still has ${n} ticket(s). Delete them or move them to another scope first.`);
+  db.prepare('DELETE FROM work_packages WHERE id = ?').run(w.id);
+  logActivity({ project_id: w.project_id, user_id: req.user.id, action: `removed new work "${w.name}"` });
   return { ok: true };
 }));
 
@@ -431,19 +507,31 @@ app.get('/api/reports/daily', requireManager, wrap((req) => {
 app.get('/api/reports/timesheet', requireManager, wrap((req) => {
   const from = isDate(req.query.from) && req.query.from ? req.query.from : todayStr();
   const to = isDate(req.query.to) && req.query.to ? req.query.to : from;
-  const rows = db.prepare(`SELECT u.name AS user_name, p.code AS project_code, p.name AS project_name, SUM(n.hours) AS hours, COUNT(*) AS entries
-    FROM daily_notes n JOIN users u ON u.id = n.user_id JOIN tasks t ON t.id = n.task_id JOIN projects p ON p.id = t.project_id
-    WHERE n.note_date BETWEEN ? AND ? GROUP BY u.id, p.id ORDER BY u.name, p.code`).all(from, to);
+  const byPackage = req.query.group === 'package';
+  const rows = byPackage
+    ? db.prepare(`SELECT p.code AS project_code, p.name AS project_name, COALESCE(w.name, 'Original scope') AS package_name,
+        w.reference AS package_ref, SUM(n.hours) AS hours, COUNT(*) AS entries
+      FROM daily_notes n JOIN tasks t ON t.id = n.task_id JOIN projects p ON p.id = t.project_id LEFT JOIN work_packages w ON w.id = t.package_id
+      WHERE n.note_date BETWEEN ? AND ? GROUP BY p.id, w.id ORDER BY p.code, w.id IS NOT NULL, w.id`).all(from, to)
+    : db.prepare(`SELECT u.name AS user_name, p.code AS project_code, p.name AS project_name, SUM(n.hours) AS hours, COUNT(*) AS entries
+      FROM daily_notes n JOIN users u ON u.id = n.user_id JOIN tasks t ON t.id = n.task_id JOIN projects p ON p.id = t.project_id
+      WHERE n.note_date BETWEEN ? AND ? GROUP BY u.id, p.id ORDER BY u.name, p.code`).all(from, to);
   if (req.query.format === 'csv') {
     const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const csv = ['Engineer,Project Code,Project,Hours,Entries', ...rows.map((r) => [r.user_name, r.project_code, r.project_name, r.hours, r.entries].map(esc).join(','))].join('\n');
+    const csv = (byPackage
+      ? ['Project Code,Project,Work,Reference,Hours,Entries', ...rows.map((r) => [r.project_code, r.project_name, r.package_name, r.package_ref, r.hours, r.entries].map(esc).join(','))]
+      : ['Engineer,Project Code,Project,Hours,Entries', ...rows.map((r) => [r.user_name, r.project_code, r.project_name, r.hours, r.entries].map(esc).join(','))]).join('\n');
     req.res.setHeader('Content-Type', 'text/csv');
     req.res.setHeader('Content-Disposition', `attachment; filename="timesheet_${from}_${to}.csv"`);
     req.res.send(csv);
     return;
   }
-  return { from, to, rows };
+  return { from, to, group: byPackage ? 'package' : 'engineer', rows };
 }));
+
+// ---------- backups (admin) ----------
+app.get('/api/admin/backups', requireAdmin, wrap(() => ({ dir: BACKUP_DIR, backups: listBackups() })));
+app.post('/api/admin/backups', requireAdmin, wrap(() => ({ file: backup({ force: true }) })));
 
 // ---------- errors & SPA fallback ----------
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
@@ -458,5 +546,6 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 3000;
 if (require.main === module) {
   app.listen(PORT, () => console.log(`Shangri-la PMS running at http://localhost:${PORT}`));
+  startBackups();
 }
 module.exports = app;
